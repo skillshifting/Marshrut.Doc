@@ -1,14 +1,20 @@
 import csv
 import io
+import logging
+import os
+import re
+import time
+import uuid
 from pathlib import Path
 from threading import RLock
 
 import pandas as pd
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi import FastAPI, HTTPException, UploadFile, File, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .seed import LABELS, create_seed
 from .ml import Classifier
@@ -16,25 +22,34 @@ from .service import Repository, STATUSES
 from .documents import KINDS, render, docx_bytes, driver_allowed
 
 BASE=Path(__file__).resolve().parents[1]
-DATA=BASE/'data'; DATA.mkdir(exist_ok=True)
+DATA=Path(os.environ.get('MARSHRUT_DATA_DIR', BASE/'data')).expanduser(); DATA.mkdir(parents=True, exist_ok=True)
 create_seed(DATA/'training.csv')
 repo=Repository(DATA/'incidents.sqlite3')
 model=Classifier(DATA/'training.csv',DATA/'classifier.joblib',DATA/'model_meta.json')
 lock=RLock()
-if model.pipeline is None: model.train()
+logger=logging.getLogger('marshrut_doc')
+if not model.available:
+    try:
+        model.train()
+    except Exception:
+        # Liveness is preserved. Readiness and ML endpoints report a controlled 503.
+        logger.exception('ML model could not be loaded or trained')
 
 app=FastAPI(title='Маршрут.Док',version='0.1.0')
 app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:5173','http://127.0.0.1:5173'],allow_methods=['*'],allow_headers=['*'])
 
-class IncidentIn(BaseModel):
+class StrictInput(BaseModel):
+    model_config=ConfigDict(extra='forbid',str_strip_whitespace=True)
+
+class IncidentIn(StrictInput):
     description: str = Field(min_length=8, max_length=5000)
-    place: str = ''
+    place: str = Field(default='',max_length=500)
     latitude: float | None = Field(default=None, ge=-90, le=90)
     longitude: float | None = Field(default=None, ge=-180, le=180)
-    time: str = ''
-    routes: str = ''
+    time: str = Field(default='',max_length=64)
+    routes: str = Field(default='',max_length=500)
     duration_minutes: int | None = Field(default=None,ge=1,le=10080)
-    details: str = ''
+    details: str = Field(default='',max_length=5000)
     safety_confirmed: bool = False
     detour_confirmed: bool = False
     stops_known: bool = False
@@ -42,26 +57,34 @@ class IncidentIn(BaseModel):
     reserve_available: bool = False
     release_adjustment_confirmed: bool = False
 
-class DecisionIn(BaseModel):
-    action: str
-    route: str = ''
-    stops: str = ''
-    period: str = ''
-    responsible: str = ''
-    notes: str = ''
-    organization: str = ''
-    organization_details: str = ''
-    carrier: str = ''
-    signer_title: str = ''
-    signer_name: str = ''
-    document_date: str = ''
-    document_number: str = ''
+    @field_validator('description')
+    @classmethod
+    def meaningful_description(cls,value):
+        if len(re.findall(r'[а-яёa-z0-9]',value.lower())) < 3:
+            raise ValueError('Описание должно содержать не менее трёх букв или цифр')
+        return value
 
-class StatusIn(BaseModel):
-    status: str
+class DecisionIn(StrictInput):
+    action: str = Field(max_length=100)
+    route: str = Field(default='',max_length=2000)
+    stops: str = Field(default='',max_length=2000)
+    period: str = Field(default='',max_length=300)
+    responsible: str = Field(default='',max_length=300)
+    notes: str = Field(default='',max_length=5000)
+    organization: str = Field(default='',max_length=500)
+    organization_details: str = Field(default='',max_length=2000)
+    carrier: str = Field(default='',max_length=500)
+    signer_title: str = Field(default='',max_length=300)
+    signer_name: str = Field(default='',max_length=300)
+    document_date: str = Field(default='',max_length=32)
+    document_number: str = Field(default='',max_length=100)
+
+class StatusIn(StrictInput):
+    status: str = Field(max_length=64)
 
 class DocIn(BaseModel):
-    body: str
+    model_config=ConfigDict(extra='forbid')
+    body: str = Field(min_length=1,max_length=30000)
 
 def safe(fn,*args):
     try: return fn(*args)
@@ -72,19 +95,80 @@ def incident(ident):
     if item is None: raise HTTPException(404,'Происшествие не найдено')
     return item
 
+def classify(text):
+    if not model.available:
+        raise HTTPException(503,'Модель классификации временно недоступна. Повторите после переобучения.')
+    try:
+        return model.predict(text)
+    except ValueError as exc:
+        logger.warning('ML inference rejected without input logging: %s',type(exc).__name__)
+        raise HTTPException(503,'Модель классификации временно недоступна. Повторите после переобучения.') from exc
+
+def build_analysis(data):
+    classification=classify(data['description'])
+    analogs=repo.analogs(data['description'])
+    ranking=repo.rank(data,analogs)
+    if classification['low_confidence']:
+        ranking['specialist_required']=True
+        question='Уточните тип события, его влияние на движение и источник сообщения.'
+        if question not in ranking['clarifying_questions']:
+            ranking['clarifying_questions'].append(question)
+    return {'classification':classification,'analogs':analogs,**ranking,
+            'synthetic_warning':'Учебные данные и исторические случаи синтетические. Качество на реальных происшествиях не доказано.'}
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(_request:Request,exc:RequestValidationError):
+    errors=exc.errors()
+    if any('description' in error.get('loc',()) for error in errors):
+        message='Описание должно содержать от 8 до 5000 символов и не может состоять только из пробелов, emoji или спецсимволов.'
+    elif any(error.get('type')=='json_invalid' for error in errors):
+        message='Некорректный JSON в запросе.'
+    else:
+        message='Проверьте формат, типы и допустимую длину полей запроса.'
+    return JSONResponse(status_code=422,content={'detail':message})
+
+@app.exception_handler(Exception)
+async def unexpected_error(request:Request,exc:Exception):
+    logger.exception('Unhandled request error method=%s path=%s type=%s',request.method,request.url.path,type(exc).__name__)
+    return JSONResponse(status_code=500,content={'detail':'Внутренняя ошибка обработана. Повторите запрос или обратитесь к администратору.'})
+
+@app.middleware('http')
+async def request_metadata(request:Request,call_next):
+    started=time.perf_counter()
+    request_id=request.headers.get('X-Request-ID') or uuid.uuid4().hex
+    response=await call_next(request)
+    response.headers['X-Request-ID']=request_id[:128]
+    response.headers['X-Content-Type-Options']='nosniff'
+    response.headers['Referrer-Policy']='same-origin'
+    logger.info('request method=%s path=%s status=%s duration_ms=%.1f',request.method,request.url.path,response.status_code,(time.perf_counter()-started)*1000)
+    return response
+
 @app.get('/api/health')
-def health(): return {'ok':True,'model_version':model.meta['version']}
+def health(): return {'ok':model.available,'status':'ready' if model.available else 'degraded','model_version':model.meta.get('version')}
+
+@app.get('/api/ready')
+def ready():
+    if not model.available: raise HTTPException(503,'Модель классификации недоступна')
+    return {'ready':True,'model_version':model.meta.get('version')}
 
 @app.get('/api/model')
-def model_info(): return model.meta
+def model_info():
+    if not model.available: raise HTTPException(503,'Модель классификации временно недоступна')
+    return model.meta
 
 @app.post('/api/model/train')
 def train():
-    with lock: return safe(model.train)
+    try:
+        with lock: return model.train()
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from exc
+    except Exception as exc:
+        logger.exception('ML training failed without logging training contents')
+        raise HTTPException(503,'Не удалось безопасно переобучить модель. Предыдущая версия не изменена.') from exc
 
 @app.post('/api/model/examples')
 async def upload_examples(file: UploadFile = File(...)):
-    if not file.filename.lower().endswith('.csv'): raise HTTPException(422,'Загрузите CSV')
+    if not (file.filename or '').lower().endswith('.csv'): raise HTTPException(422,'Загрузите CSV')
     raw=await file.read()
     if len(raw)>2_000_000: raise HTTPException(413,'CSV слишком большой')
     try:
@@ -93,32 +177,30 @@ async def upload_examples(file: UploadFile = File(...)):
         if incoming.empty or len(incoming)>1000: raise ValueError('Нужно от 1 до 1000 строк')
         if not set(incoming.label).issubset(LABELS): raise ValueError('Неизвестная категория')
         if any(incoming.text.astype(str).str.strip().str.len()<8): raise ValueError('Описание должно содержать не менее 8 символов')
+        if any(incoming.text.astype(str).str.len()>5000): raise ValueError('Описание не должно превышать 5000 символов')
+        if any(incoming.text.astype(str).map(lambda value: len(re.findall(r'[а-яёa-z0-9]',value.lower())) < 3)):
+            raise ValueError('Описание должно содержать не менее трёх букв или цифр')
         if 'scenario_group' not in incoming: incoming['scenario_group']=['upload-'+str(i) for i in range(len(incoming))]
         if 'source' not in incoming: incoming['source']='Загруженный CSV; происхождение не проверено'
         incoming=incoming[['text','label','scenario_group','source']]
+        if any(incoming.scenario_group.astype(str).str.len()>200) or any(incoming.source.astype(str).str.len()>500):
+            raise ValueError('Слишком длинные scenario_group или source')
         with lock:
-            incoming.to_csv(DATA/'training.csv',mode='a',index=False,header=False,encoding='utf-8')
+            incoming.to_csv(model.data,mode='a',index=False,header=False,encoding='utf-8')
         return {'added':len(incoming),'message':'Примеры добавлены. Нажмите «Переобучить модель».'}
     except (ValueError,UnicodeDecodeError,pd.errors.ParserError) as exc: raise HTTPException(422,str(exc))
 
 @app.post('/api/analyze')
 def analyze(payload: IncidentIn):
     data=payload.model_dump()
-    with lock: classification=model.predict(data['description'])
-    analogs=repo.analogs(data['description'])
-    ranking=repo.rank(data,analogs)
-    analysis={'classification':classification,'analogs':analogs,**ranking,'synthetic_warning':'Учебные данные и исторические случаи синтетические. Качество на реальных происшествиях не доказано.'}
-    return repo.create(data,analysis)
+    return repo.create(data,build_analysis(data))
 
 @app.put('/api/incidents/{ident}/payload')
 def correct_payload(ident:int,payload:IncidentIn):
     item=incident(ident)
     if item['status'] in STATUSES[2:]: raise HTTPException(422,'Утверждённый случай нельзя исправить')
     data=payload.model_dump()
-    with lock: classification=model.predict(data['description'])
-    analogs=repo.analogs(data['description'])
-    analysis={'classification':classification,'analogs':analogs,**repo.rank(data,analogs),
-              'synthetic_warning':'Учебные данные и исторические случаи синтетические. Качество на реальных происшествиях не доказано.'}
+    analysis=build_analysis(data)
     import json
     from .service import now
     with repo.db() as db:
@@ -185,5 +267,12 @@ def simulate(ident:int):
 # The distributable includes the Vite build. FastAPI serves it on the same
 # origin as /api, so an operator can run the packaged application without Node.
 FRONTEND_DIST=BASE.parent/'frontend'/'dist'
+
+@app.get('/map-config.js',include_in_schema=False)
+def map_config():
+    configured=FRONTEND_DIST/'map-config.js'
+    body=configured.read_text(encoding='utf-8') if configured.is_file() else "window.MARSHRUT_DOC_YANDEX_KEY = '';\n"
+    return Response(body,media_type='text/javascript',headers={'Cache-Control':'no-store'})
+
 if (FRONTEND_DIST/'index.html').is_file():
     app.mount('/', StaticFiles(directory=FRONTEND_DIST, html=True), name='frontend')
