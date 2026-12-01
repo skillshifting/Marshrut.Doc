@@ -25,7 +25,8 @@ class Repository:
             db.executescript('''CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY, description TEXT, type TEXT, place TEXT, routes TEXT, duration INTEGER, measure TEXT, outcome TEXT, source TEXT);
             CREATE TABLE IF NOT EXISTS incidents (id INTEGER PRIMARY KEY, payload TEXT NOT NULL, analysis TEXT NOT NULL, decision TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'Черновик', updated_at TEXT);
             CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, incident_id INTEGER, at TEXT, action TEXT, details TEXT);
-            CREATE TABLE IF NOT EXISTS documents (incident_id INTEGER, doc_type TEXT, body TEXT, updated_at TEXT, PRIMARY KEY(incident_id, doc_type));''')
+            CREATE TABLE IF NOT EXISTS documents (incident_id INTEGER, doc_type TEXT, body TEXT, updated_at TEXT, PRIMARY KEY(incident_id, doc_type));
+            CREATE TABLE IF NOT EXISTS routing_decisions (incident_id INTEGER PRIMARY KEY, body TEXT NOT NULL, updated_at TEXT NOT NULL);''')
             if not db.execute('SELECT 1 FROM history LIMIT 1').fetchone():
                 db.executemany('INSERT INTO history(description,type,place,routes,duration,measure,outcome,source) VALUES(?,?,?,?,?,?,?,?)',
                                [(d,LABELS[t],p,r,mins,m,o,'Синтетический учебный случай') for d,t,p,r,mins,m,o in HISTORY])
@@ -57,6 +58,8 @@ class Repository:
         for key in ['payload','analysis','decision']:
             item[key] = json.loads(item[key])
         item['events'] = [dict(x) for x in db.execute('SELECT at,action,details FROM events WHERE incident_id=? ORDER BY id DESC',(item['id'],))]
+        routing=db.execute('SELECT body FROM routing_decisions WHERE incident_id=?',(item['id'],)).fetchone()
+        item['routing']=json.loads(routing['body']) if routing else None
         return item
 
     def analogs(self, description, limit=3):
@@ -82,7 +85,8 @@ class Repository:
                 if not payload.get('stops_known'): blockers.append('Известные остановки объезда')
             if action == ACTIONS[1] and not payload.get('turnaround_confirmed'):
                 blockers.append('Подтверждённый разворотный пункт')
-            if action == ACTIONS[3] and not payload.get('reserve_available'):
+            reserve_available=payload.get('reserve_status')=='available' or payload.get('reserve_available') or payload.get('reserve_vehicles',0)>0
+            if action == ACTIONS[3] and not reserve_available:
                 blockers.append('Наличие резервного транспорта')
             if action == ACTIONS[4] and not payload.get('release_adjustment_confirmed'):
                 blockers.append('Возможность корректировки выпуска')
@@ -136,6 +140,28 @@ class Repository:
             db.execute('DELETE FROM documents WHERE incident_id=?',(ident,))
         return self.get(ident)
 
+    def save_routing(self,ident,routing):
+        item=self.get(ident)
+        if item is None: raise ValueError('Происшествие не найдено')
+        if item['status'] in STATUSES[2:]: raise ValueError('Утверждённое решение нельзя изменить')
+        decision=dict(item['decision'])
+        option=routing['option']
+        decision.update(action=ACTIONS[2],route=' → '.join(option.get('street_sequence') or option['edge_ids']),
+                        stops=', '.join(routing['served_stop_names']),
+                        notes=(decision.get('notes') or '').strip())
+        with self.db() as db:
+            db.execute('INSERT INTO routing_decisions VALUES(?,?,?) ON CONFLICT(incident_id) DO UPDATE SET body=excluded.body,updated_at=excluded.updated_at',
+                       (ident,json.dumps(routing,ensure_ascii=False),now()))
+            db.execute('UPDATE incidents SET decision=?,updated_at=? WHERE id=?',(json.dumps(decision,ensure_ascii=False),now(),ident))
+            db.execute('DELETE FROM documents WHERE incident_id=?',(ident,))
+            self.log(db,ident,'Вариант маршрута применён',f"{routing['route_name']}; граф {routing['graph_version']}; вариант {routing['option_index']+1}")
+        return self.get(ident)
+
+    def invalidate_routing(self,ident):
+        with self.db() as db:
+            removed=db.execute('DELETE FROM routing_decisions WHERE incident_id=?',(ident,)).rowcount
+            if removed: self.log(db,ident,'Расчёт маршрута сброшен','Изменены исходные сведения о происшествии')
+
     def transition(self,ident,target):
         item=self.get(ident)
         if item is None: raise ValueError('Происшествие не найдено')
@@ -151,7 +177,8 @@ class Repository:
                 raise ValueError('Для изменения маршрута подтвердите объезд, трассу и остановки')
             if action == ACTIONS[1] and not (p.get('turnaround_confirmed') and d.get('route','').strip() and d.get('stops','').strip()):
                 raise ValueError('Для укороченных рейсов подтвердите разворот, трассу и остановки')
-            if action == ACTIONS[3] and not p.get('reserve_available'): raise ValueError('Резервный транспорт не подтверждён')
+            reserve_available=p.get('reserve_status')=='available' or p.get('reserve_available') or p.get('reserve_vehicles',0)>0
+            if action == ACTIONS[3] and not reserve_available: raise ValueError('Резервный транспорт не подтверждён')
             if action == ACTIONS[4] and not p.get('release_adjustment_confirmed'): raise ValueError('Корректировка выпуска не подтверждена')
         with self.db() as db:
             db.execute('UPDATE incidents SET status=?,updated_at=? WHERE id=?',(target,now(),ident))

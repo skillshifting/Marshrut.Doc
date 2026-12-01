@@ -63,6 +63,26 @@ def driver_action(action):
     return '[действие уточняется специалистом]'
 
 
+def routing_details(item):
+    routing=item.get('routing')
+    if not routing: return []
+    option=routing['option']
+    streets=' → '.join(option.get('street_sequence') or option.get('edge_ids') or []) or '[улицы не указаны]'
+    served=', '.join(routing.get('served_stop_names') or []) or '[нет данных]'
+    skipped=', '.join(routing.get('skipped_stop_names') or []) or 'нет'
+    headway=option.get('estimated_headway_minutes')
+    return [
+        f"Источник и версия графа: {routing.get('source','не указан')}; {routing.get('graph_version','без версии')}.",
+        f"Исходная трасса (ребра графа): {', '.join(routing.get('original_edge_ids') or []) or '[нет данных]'}.",
+        f"Перекрытые участки: {', '.join(routing.get('blocked_edge_ids') or []) or 'нет'}.",
+        f"Новая трасса: {streets}.",
+        f"Действующие остановки: {served}. Временно недоступные остановки: {skipped}.",
+        f"Расчёт: {option.get('distance_m',0)/1000:.2f} км; {option.get('travel_minutes','нет данных')} мин; расчётный интервал: {headway if headway is not None else 'нет данных'} мин.",
+        'Обоснование: выбран допустимый путь по ориентированному графу без перекрытых и запрещённых для автобуса ребер; окончательная проверка выполняется специалистом.',
+        'Условие возврата: подтверждённое снятие ограничений, проверка исходной трассы и отдельное решение ответственного специалиста.'
+    ]
+
+
 def render(item, kind):
     if kind not in KINDS:
         raise ValueError('Неизвестный вид документа')
@@ -85,6 +105,7 @@ def render(item, kind):
     draft = 'ПРОЕКТ — НЕ ПОДПИСАНО' if kind != 'driver' or item['status'] not in APPROVED else 'ДЛЯ ДОВЕДЕНИЯ ПОСЛЕ УТВЕРЖДЕНИЯ'
     date_number = f'от {date} № {number}'
     note = (d.get('notes') or '').strip()
+    route_block=routing_details(item)
     if kind == 'operator':
         lines = [org, f'Кому: {responsible}', draft, 'СЛУЖЕБНАЯ ЗАПИСКА', date_number,
                  'О проверке мер при нарушении движения', '',
@@ -95,7 +116,7 @@ def render(item, kind):
                  f'Ответственный за подготовку: {responsible}.']
         if action in CHANGE_ACTIONS: lines.append(f'Для проверки: трасса {route}; остановки {stops}.')
         if note: lines.append(f'Уточнение специалиста: {note}')
-        return '\n'.join(lines + ['', 'Подпись: [должность оператора] __________ [Ф.И.О. оператора]'])
+        return '\n'.join(lines + route_block + ['', 'Подпись: [должность оператора] __________ [Ф.И.О. оператора]'])
     if kind == 'order':
         lines = [org, draft, 'РАСПОРЯЖЕНИЕ', date_number,
                  'О временных мерах при нарушении движения', '',
@@ -106,7 +127,7 @@ def render(item, kind):
                  '4. При изменении обстановки сообщить диспетчеру и представить предложения по восстановлению обычной схемы движения.']
         if action in CHANGE_ACTIONS: lines.insert(8, f'Трасса: {route}. Остановки: {stops}.')
         if note: lines.append(f'Дополнительное указание: {note}')
-        return '\n'.join(lines + ['', f'Подпись: {signer_title} __________ {signer}'])
+        return '\n'.join(lines + route_block + ['', f'Подпись: {signer_title} __________ {signer}'])
     if kind == 'carrier':
         lines = [org, f'Справочные данные: {value(d, "organization_details", "адрес, телефон, e-mail, ОГРН и ИНН/КПП при необходимости")}',
                  f'Кому: {carrier}', draft, date_number,
@@ -115,12 +136,13 @@ def render(item, kind):
                  f'На рассмотрение направляется мера: {measure}. Предполагаемый период: {period}.',
                  'Просим проверить возможность исполнения, сообщить о препятствиях и назначить контактное лицо. Доведение указаний водителям допускается после утверждения решения и подтверждения условий движения.']
         if action in CHANGE_ACTIONS: lines.append(f'Для проверки: трасса {route}; остановки {stops}.')
-        return '\n'.join(lines + [f'Ответственный за взаимодействие: {responsible}.', '', f'Подпись: {signer_title} __________ {signer}'])
+        return '\n'.join(lines + route_block + [f'Ответственный за взаимодействие: {responsible}.', '', f'Подпись: {signer_title} __________ {signer}'])
     lines = [org, f'Кому: водителям маршрутов {routes}', draft, 'ОПЕРАТИВНАЯ ИНСТРУКЦИЯ',
              date_number, 'О порядке движения на период нарушения', '',
              f'Место: {place}. Период: {period}.',
              f'Действие: {driver_action(action)}.']
     if action in CHANGE_ACTIONS: lines += [f'Трасса: {route}.', f'Остановки: {stops}.']
+    lines += route_block
     lines += [f'Связь с ответственным: {responsible}.',
               'При невозможности безопасного выполнения немедленно остановить изменение схемы и сообщить диспетчеру. Исполнять только после официального доведения утверждённого решения.',
               '', 'Подпись: [должность лица, доводящего инструкцию] __________ [Ф.И.О.]']

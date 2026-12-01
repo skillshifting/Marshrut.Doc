@@ -20,6 +20,7 @@ from .seed import LABELS, create_seed
 from .ml import Classifier
 from .service import Repository, STATUSES
 from .documents import KINDS, render, docx_bytes, driver_allowed
+from .routing_api import router as routing_router, PlanIn, calculate as calculate_route
 
 BASE=Path(__file__).resolve().parents[1]
 DATA=Path(os.environ.get('MARSHRUT_DATA_DIR', BASE/'data')).expanduser(); DATA.mkdir(parents=True, exist_ok=True)
@@ -37,6 +38,7 @@ if not model.available:
 
 app=FastAPI(title='Маршрут.Док',version='0.1.0')
 app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:5173','http://127.0.0.1:5173'],allow_methods=['*'],allow_headers=['*'])
+app.include_router(routing_router)
 
 class StrictInput(BaseModel):
     model_config=ConfigDict(extra='forbid',str_strip_whitespace=True)
@@ -56,6 +58,14 @@ class IncidentIn(StrictInput):
     turnaround_confirmed: bool = False
     reserve_available: bool = False
     release_adjustment_confirmed: bool = False
+    route_id: str = Field(default='',max_length=100)
+    direction: str = Field(default='',max_length=100)
+    affected_edge_ids: list[str] = Field(default_factory=list,max_length=1000)
+    reserve_status: str = Field(default='unknown',pattern='^(unknown|available|unavailable)$')
+    active_vehicles: int | None = Field(default=None,ge=0,le=1000)
+    reserve_vehicles: int = Field(default=0,ge=0,le=1000)
+    original_headway_minutes: float | None = Field(default=None,gt=0,le=1440)
+    restrictions: str = Field(default='',max_length=2000)
 
     @field_validator('description')
     @classmethod
@@ -85,6 +95,13 @@ class StatusIn(StrictInput):
 class DocIn(BaseModel):
     model_config=ConfigDict(extra='forbid')
     body: str = Field(min_length=1,max_length=30000)
+
+class RoutingSelectionIn(StrictInput):
+    plan: PlanIn
+    option_index: int = Field(ge=0,le=2)
+    route_name: str = Field(min_length=1,max_length=200)
+    graph_version: str = Field(min_length=1,max_length=100)
+    acknowledged: bool
 
 def safe(fn,*args):
     try: return fn(*args)
@@ -207,6 +224,7 @@ def correct_payload(ident:int,payload:IncidentIn):
         db.execute('UPDATE incidents SET payload=?,analysis=?,updated_at=? WHERE id=?',(json.dumps(data,ensure_ascii=False),json.dumps(analysis,ensure_ascii=False),now(),ident))
         db.execute('DELETE FROM documents WHERE incident_id=?',(ident,))
         repo.log(db,ident,'Сведения исправлены','Анализ и рекомендации пересчитаны')
+    repo.invalidate_routing(ident)
     return incident(ident)
 
 @app.get('/api/incidents')
@@ -214,6 +232,25 @@ def incidents(): return repo.list_incidents()
 
 @app.get('/api/incidents/{ident}')
 def get_incident(ident:int): return incident(ident)
+
+@app.post('/api/incidents/{ident}/routing/select')
+def select_routing(ident:int,body:RoutingSelectionIn):
+    item=incident(ident)
+    if item['status'] in STATUSES[2:]: raise HTTPException(422,'Утверждённый случай нельзя изменить')
+    if not body.acknowledged: raise HTTPException(422,'Подтвердите ознакомление с ограничениями расчёта')
+    try: result=calculate_route(body.plan)
+    except (ValueError,KeyError) as exc: raise HTTPException(422,'Некорректные данные графа или маршрута: '+str(exc)) from exc
+    if result['status']!='proposed' or body.option_index>=len(result['options']):
+        raise HTTPException(409,'Выбранный вариант недоступен')
+    option=result['options'][body.option_index]
+    stop_names={stop.id:stop.name for stop in body.plan.stops}
+    routing={'route_name':body.route_name,'graph_version':body.graph_version,'option_index':body.option_index,
+             'option':option,'blocked_edge_ids':body.plan.blocked_edge_ids,
+             'original_edge_ids':body.plan.original_edge_ids or [],
+             'served_stop_names':[stop_names[s] for s in option['served_stops']],
+             'skipped_stop_names':[stop_names[s] for s in option['skipped_stops']],
+             'constraints_acknowledged':True,'source':'© OpenStreetMap contributors, ODbL 1.0; учебный сценарий, не данные действующего маршрута'}
+    return safe(repo.save_routing,ident,routing)
 
 @app.put('/api/incidents/{ident}/decision')
 def update_decision(ident:int,body:DecisionIn):
@@ -271,7 +308,8 @@ FRONTEND_DIST=BASE.parent/'frontend'/'dist'
 @app.get('/map-config.js',include_in_schema=False)
 def map_config():
     configured=FRONTEND_DIST/'map-config.js'
-    body=configured.read_text(encoding='utf-8') if configured.is_file() else "window.MARSHRUT_DOC_YANDEX_KEY = '';\n"
+    key=os.environ.get('YANDEX_MAPS_API_KEY','')
+    body=configured.read_text(encoding='utf-8') if configured.is_file() else f"window.MARSHRUT_DOC_YANDEX_KEY = {key!r};\n"
     return Response(body,media_type='text/javascript',headers={'Cache-Control':'no-store'})
 
 if (FRONTEND_DIST/'index.html').is_file():

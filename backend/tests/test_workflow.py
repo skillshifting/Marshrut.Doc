@@ -66,6 +66,25 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(corrected['payload']['place'],'Невский проспект, у остановки')
         self.assertEqual(corrected['payload']['longitude'],30.34)
 
+    def test_routing_is_integrated_saved_and_rendered_in_document(self):
+        created=self.client.post('/api/analyze',json=self.payload(active_vehicles=3,reserve_vehicles=0,reserve_status='unavailable')).json()
+        demo=self.client.get('/api/routing/demo').json(); name=demo.pop('name'); version=demo.pop('graph_version'); demo.pop('attribution')
+        planned=self.client.post('/api/routing/plan',json=demo)
+        self.assertEqual(planned.status_code,200)
+        self.assertEqual(planned.json()['status'],'proposed')
+        selected=self.client.post(f'/api/incidents/{created["id"]}/routing/select',json={
+            'plan':demo,'option_index':0,'route_name':name,'graph_version':version,'acknowledged':True})
+        self.assertEqual(selected.status_code,200)
+        item=selected.json()
+        self.assertEqual(item['decision']['action'],'Временное изменение маршрута')
+        self.assertEqual(item['routing']['graph_version'],version)
+        self.assertTrue(item['decision']['route'])
+        body=next(x['body'] for x in self.client.get(f'/api/incidents/{created["id"]}/documents').json() if x['kind']=='operator')
+        self.assertIn('Перекрытые участки:',body)
+        self.assertIn('Условие возврата',body)
+        corrected=self.client.put(f'/api/incidents/{created["id"]}/payload',json=self.payload(place='Другое место')).json()
+        self.assertIsNone(corrected['routing'])
+
     def test_manual_approval_and_real_docx(self):
         created=self.client.post('/api/analyze',json=self.payload()).json(); ident=created['id']
         url=f'/api/incidents/{ident}'
@@ -129,17 +148,19 @@ class WorkflowTests(unittest.TestCase):
         data.write_bytes(main.model.data.read_bytes())
         classifier=Classifier(data,base/'classifier.joblib',base/'metadata.json')
         first=classifier.train()
-        self.assertEqual(first['count'],120)
+        with data.open(encoding='utf-8-sig') as source:
+            original_count=sum(1 for _ in source)-1
+        self.assertEqual(first['count'],original_count)
         self.assertEqual(first['train_count']+first['test_count'],first['count'])
         import pandas as pd
         frame=pd.read_csv(data,encoding='utf-8-sig').fillna('')
         groups=_groups(frame)
-        self.assertEqual(len(groups),120)
+        self.assertEqual(len(groups),original_count)
         with data.open('a',encoding='utf-8',newline='') as f:
             csv.writer(f).writerow(['В ином районе автобус заглох из-за аккумулятора','Поломка транспортного средства','new-independent-incident','Тестовый CSV'])
         second=classifier.train()
-        self.assertEqual(second['count'],121)
-        self.assertEqual(Classifier(data,base/'classifier.joblib',base/'metadata.json').meta['count'],121)
+        self.assertEqual(second['count'],original_count+1)
+        self.assertEqual(Classifier(data,base/'classifier.joblib',base/'metadata.json').meta['count'],original_count+1)
 
     def test_csv_upload_and_retrain_endpoint(self):
         base=Path(self.temp.name)
@@ -148,14 +169,16 @@ class WorkflowTests(unittest.TestCase):
         main.model=Classifier(data,base/'classifier.joblib',base/'metadata.json')
         main.DATA=base
         try:
+            with data.open(encoding='utf-8-sig') as source:
+                original_count=sum(1 for _ in source)-1
             raw='text,label,scenario_group,source\n"Автобус потерял питание в ином районе и остановился",Поломка транспортного средства,uploaded-1,Тестовый файл\n'
             uploaded=self.client.post('/api/model/examples',files={'file':('new.csv',raw.encode('utf-8'),'text/csv')})
             self.assertEqual(uploaded.status_code,200)
             self.assertEqual(uploaded.json()['added'],1)
             retrained=self.client.post('/api/model/train')
             self.assertEqual(retrained.status_code,200)
-            self.assertEqual(retrained.json()['count'],121)
-            self.assertEqual(self.client.get('/api/model').json()['count'],121)
+            self.assertEqual(retrained.json()['count'],original_count+1)
+            self.assertEqual(self.client.get('/api/model').json()['count'],original_count+1)
         finally:
             main.model,main.DATA=original_model,original_data
 

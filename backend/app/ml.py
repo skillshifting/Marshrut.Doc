@@ -15,6 +15,7 @@ from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.pipeline import make_pipeline
 
 from .seed import LABELS
+from .scalable_groups import groups as scalable_groups
 
 ARTIFACT_SCHEMA_VERSION = 1
 CONFIDENCE_THRESHOLD = 0.30
@@ -27,33 +28,8 @@ def _norm(text):
 
 
 def _groups(frame):
-    """Join supplied scenario IDs and near duplicates into connected components."""
-    texts = frame.text.map(_norm).tolist()
-    vectorizer = TfidfVectorizer(analyzer='char', ngram_range=(3, 5))
-    similarity = cosine_similarity(vectorizer.fit_transform(texts))
-    parents = list(range(len(texts)))
-
-    def root(i):
-        while parents[i] != i:
-            parents[i] = parents[parents[i]]
-            i = parents[i]
-        return i
-
-    def merge(a, b):
-        parents[root(a)] = root(b)
-
-    by_id = {}
-    for i, row in frame.iterrows():
-        group = str(row.get('scenario_group', '')).strip()
-        if group and group.lower() != 'nan':
-            if group in by_id:
-                merge(i, by_id[group])
-            by_id[group] = i
-    for i in range(len(texts)):
-        for j in range(i):
-            if similarity[i, j] >= .78 or texts[i] == texts[j]:
-                merge(i, j)
-    return [root(i) for i in range(len(texts))]
+    """Group declared families and near duplicates without an N×N dense matrix."""
+    return scalable_groups(frame)
 
 
 class Classifier:
@@ -159,7 +135,10 @@ class Classifier:
             groups=len(set(groups)),
             test_groups=len(test_groups),
             accuracy=float(accuracy_score(frame.label[test], prediction)),
+            macro_precision=float(report['macro avg']['precision']),
+            macro_recall=float(report['macro avg']['recall']),
             macro_f1=float(report['macro avg']['f1-score']),
+            per_class={label:{key:float(report[label][key]) for key in ('precision','recall','f1-score')} for label in LABELS},
             matrix=matrix,
             labels=LABELS,
             thresholds={'confidence': CONFIDENCE_THRESHOLD, 'similarity': SIMILARITY_THRESHOLD},

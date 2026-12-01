@@ -7,6 +7,6 @@ if errorlevel 1 (
   exit /b 1
 )
 if not exist "node_modules" (
-  call npm install || exit /b 1
+  call npm ci --cache .npm-cache || exit /b 1
 )
 call npm run dev

@@ -125,7 +125,7 @@ h1,h2,h3,p { margin-top: 0; }
 .page-heading p { margin: 0; color: var(--muted); font-size: 13px; }
 .section-title { margin-bottom: 3px; font-size: 18px; line-height: 1.35; font-weight: 750; letter-spacing: -.025em; color: var(--heading); }
 
-.progress-steps { display: grid; grid-template-columns: repeat(4,1fr); gap: 0; margin: -3px 0 17px; border-bottom: 1px solid var(--line); }
+.progress-steps { display: grid; grid-template-columns: repeat(5,1fr); gap: 0; margin: -3px 0 17px; border-bottom: 1px solid var(--line); }
 .progress-step { display: flex; align-items: center; gap: 8px; margin-bottom: -1px; padding: 9px 11px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); text-align: left; font-size: 13px; font-weight: 500; }
 .progress-step:hover { color: var(--ink); }
 .progress-step.current { color: var(--ink); border-bottom-color: var(--accent); font-weight: 750; }
@@ -180,6 +180,17 @@ h1,h2,h3,p { margin-top: 0; }
 .ml-spark span { position: absolute; top: -3px; width: 2px; height: 5px; background: var(--accent); }
 .analogue-row { display: grid; grid-template-columns: 23px minmax(0,1fr) auto; align-items: start; gap: 11px; padding: 10px 0; border-top: 1px solid var(--line); }
 .analogue-row:last-child { padding-bottom: 0; }
+.routing-map { overflow: hidden; border: 1px solid var(--line); background: var(--map-surface); }
+.routing-map svg { display: block; width: 100%; min-height: 260px; }
+.routing-legend { display: flex; flex-wrap: wrap; gap: 16px; padding: 8px 11px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; }
+.routing-legend span { display: flex; align-items: center; gap: 6px; }
+.routing-legend i { width: 23px; height: 4px; background: #87949a; }
+.routing-legend .route-red { background: #c23934; }.routing-legend .route-blue { background: #176b87; }
+.route-edge-check { display: flex; align-items: flex-start; gap: 9px; padding: 9px; border: 1px solid var(--line); font-size: 12px; cursor: pointer; }
+.route-edge-check input { margin-top: 3px; }.route-edge-check span,.route-edge-check small { display: block; }.route-edge-check small { color: var(--muted); font-family: 'JetBrains Mono Variable',monospace; }
+.routing-option { width: 100%; display: grid; grid-template-columns: 30px minmax(0,1fr) 22px; align-items: start; gap: 10px; padding: 12px; border: 1px solid var(--line); background: var(--card); text-align: left; font-size: 13px; }
+.routing-option:hover,.routing-option.selected { border-color: var(--accent); background: var(--pale); }.routing-option-index { font: 700 16px 'JetBrains Mono Variable',monospace; color: var(--accent); }
+.routing-option small { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; }
 .toast { position: fixed; right: 20px; bottom: 20px; z-index: 20; display: flex; align-items: center; gap: 10px; max-width: min(440px,calc(100vw - 40px)); padding: 10px 13px; border: 1px solid var(--neutral-border); border-radius: 2px; background: var(--sidebar); color: #fff; font-size: 13px; }
 .toast button { margin-left: auto; font-size: 18px; }
 
